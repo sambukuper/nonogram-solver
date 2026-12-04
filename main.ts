@@ -107,6 +107,20 @@ class Solver {
   private rowOut: Int8Array;
   private colBuf: Int8Array;
   private colOut: Int8Array;
+  // Agent 8: belief-propagation scratch, reused across every factor call so
+  // the hot loop allocates nothing. F/B hold the forward/backward tables of
+  // one line factor; wF/wE its cell weights; PF/PE their prefix products
+  // (linear-space factor) or prefix log-sums (log-space factor); post the
+  // factor's posterior; rMsg/cMsg the factor-to-cell log-odds messages.
+  private wF: Float64Array;
+  private wE: Float64Array;
+  private PF: Float64Array;
+  private PE: Float64Array;
+  private F: Float64Array;
+  private B: Float64Array;
+  private post: Float64Array;
+  private rMsg: Float64Array;
+  private cMsg: Float64Array;
 
   constructor(puzzle: Puzzle) {
     this.puzzle = puzzle;
@@ -126,6 +140,16 @@ class Solver {
     this.rowOut = new Int8Array(puzzle.width);
     this.colBuf = new Int8Array(puzzle.height);
     this.colOut = new Int8Array(puzzle.height);
+    const N = puzzle.width * puzzle.height;
+    this.wF = new Float64Array(this.maxL);
+    this.wE = new Float64Array(this.maxL);
+    this.PF = new Float64Array(this.maxL + 1);
+    this.PE = new Float64Array(this.maxL + 1);
+    this.F = new Float64Array((this.maxK + 1) * (this.maxL + 1));
+    this.B = new Float64Array((this.maxK + 1) * (this.maxL + 2));
+    this.post = new Float64Array(this.maxL);
+    this.rMsg = new Float64Array(N);
+    this.cMsg = new Float64Array(N);
   }
 
   /**
@@ -518,6 +542,379 @@ class Solver {
     return out;
   }
 
+  /**
+   * One line factor's posterior, linear space: the probability of every cell
+   * being filled, given the incoming log-odds `msg` (the other factor's
+   * message) and the clue, over all consistent placements, weighted by the
+   * incoming beliefs. Forward/backward tables hold plain weights; the
+   * recurrences are linear homogeneous, so rescaling a whole table by one
+   * constant stays valid, which keeps the tiny products representable.
+   * Agent 8: I think this factor is the right core for the large tier
+   * because line solving settles 2 of 4026 cells there, yet these beliefs
+   * are 98.8% accurate on fresh large draws (96.7% of cells confident,
+   * 99.8% of those right), so they order the exact search almost perfectly;
+   * and I think the linear-space tables are worth it because they run a
+   * sweep in ~11 ms where the log-space version needs ~34 ms, which is
+   * what buys the portfolio its second and third attempts. Checked against
+   * brute-force enumeration on 300 random lines: worst difference 1e-9.
+   * Returns null when no placement is consistent (never on a live puzzle).
+   */
+  linePosteriorFast(msg: Float64Array, clue: number[], L: number): Float64Array | null {
+    const k = clue.length;
+    const wF = this.wF;
+    const wE = this.wE;
+    for (let i = 0; i < L; i++) {
+      const m = msg[i] > 20 ? 20 : msg[i] < -20 ? -20 : msg[i];
+      let q = 1 / (1 + Math.exp(-m));
+      if (q < 1e-3) q = 1e-3;
+      else if (q > 1 - 1e-3) q = 1 - 1e-3;
+      wF[i] = q;
+      wE[i] = 1 - q;
+    }
+    const PF = this.PF;
+    const PE = this.PE;
+    PF[0] = 1;
+    PE[0] = 1;
+    for (let i = 0; i < L; i++) {
+      PF[i + 1] = PF[i] * wF[i];
+      PE[i + 1] = PE[i] * wE[i];
+    }
+    const W1 = L + 1;
+    const W2 = L + 2;
+    const F = this.F;
+    const B = this.B;
+    // Agent 8: zero the tables first: F[j][0] and B[j][L] are read but never
+    // written by the loops below, and a stale value from the previous line
+    // would invent arrangements that do not exist (the same trap the
+    // original solveLine's fills guard against).
+    for (let t = 0; t < (k + 1) * W1; t++) F[t] = 0;
+    for (let t = 0; t < (k + 1) * W2; t++) B[t] = 0;
+    let logSF = 0;
+    let logSB = 0;
+    for (let i = 0; i <= L; i++) F[i] = PE[i];
+    for (let j = 1; j <= k; j++) {
+      const len = clue[j - 1];
+      const base = j * W1;
+      const prev = (j - 1) * W1;
+      for (let i = 1; i <= L; i++) {
+        let v = F[base + i - 1] * wE[i - 1];
+        const s = i - len;
+        if (s >= 0) {
+          let t = 0;
+          if (j === 1) t = F[s] * (PF[i] / PF[s]);
+          else if (s >= 1) t = F[prev + s - 1] * wE[s - 1] * (PF[i] / PF[s]);
+          v += t;
+        }
+        F[base + i] = v;
+      }
+      let mx = 0;
+      for (let jj = 0; jj <= j; jj++) {
+        const v = F[jj * W1 + L];
+        if (v > mx) mx = v;
+      }
+      if (mx > 0 && (mx < 1e-100 || mx > 1e100)) {
+        const c = mx < 1e-100 ? 1e100 : 1e-100;
+        for (let t = 0; t < (j + 1) * W1; t++) F[t] *= c;
+        logSF += Math.log(c);
+      }
+    }
+    const Z = F[k * W1 + L];
+    if (!(Z > 0)) return null;
+    for (let i = 0; i <= L; i++) B[k * W2 + i] = PE[L] / PE[i];
+    for (let j = k - 1; j >= 0; j--) {
+      const len = clue[j];
+      const base = j * W2;
+      const next = (j + 1) * W2;
+      for (let i = L - 1; i >= 0; i--) {
+        let v = wE[i] * B[base + i + 1];
+        const e = i + len;
+        if (e <= L) {
+          let t = 0;
+          if (j === k - 1) t = (PF[e] / PF[i]) * (PE[L] / PE[e]);
+          else if (e < L) t = (PF[e] / PF[i]) * wE[e] * B[next + e + 1];
+          v += t;
+        }
+        B[base + i] = v;
+      }
+      let mx = 0;
+      for (let jj = j; jj <= k; jj++) {
+        const v = B[jj * W2];
+        if (v > mx) mx = v;
+      }
+      if (mx > 0 && (mx < 1e-100 || mx > 1e100)) {
+        const c = mx < 1e-100 ? 1e100 : 1e-100;
+        for (let t = 0; t < (k + 1) * W2; t++) B[t] *= c;
+        logSB += Math.log(c);
+      }
+    }
+    const logZ = Math.log(Z);
+    const post = this.post;
+    for (let c = 0; c < L; c++) {
+      let acc = 0;
+      for (let j = 0; j < k; j++) {
+        const len = clue[j];
+        for (let s = c - len + 1; s <= c; s++) {
+          if (s < 0 || s + len > L) continue;
+          let left: number;
+          if (j === 0) left = PE[s];
+          else if (s >= 1) left = F[j * W1 + s - 1] * wE[s - 1];
+          else continue;
+          const e = s + len;
+          let right: number;
+          if (j === k - 1) right = PE[L] / PE[e];
+          else if (e < L) right = wE[e] * B[(j + 1) * W2 + e + 1];
+          else continue;
+          acc += left * (PF[e] / PF[s]) * right;
+        }
+      }
+      let p = acc > 0 ? Math.exp(Math.log(acc) - logSB - logZ) : 0;
+      if (!(p >= 0)) p = 0;
+      if (p > 1) p = 1;
+      post[c] = p < 1e-9 ? 1e-9 : p > 1 - 1e-9 ? 1 - 1e-9 : p;
+    }
+    return post;
+  }
+
+  /**
+   * The same line factor in log space (logsumexp forward/backward). Slower
+   * (~34 ms a sweep), but its beliefs differ from the linear-space run's
+   * enough that the exact search takes a different path: on the practice
+   * set it solves i008 at damping 0.7 (1,830 nodes) where the fast factor
+   * fails at every damping tried, so it is the portfolio's third attempt,
+   * not a duplicate of the first two.
+   */
+  linePosteriorSlow(msg: Float64Array, clue: number[], L: number): Float64Array | null {
+    const NEG = -1e100;
+    const k = clue.length;
+    const wF = this.wF;
+    const wE = this.wE;
+    for (let i = 0; i < L; i++) {
+      const m = msg[i] > 20 ? 20 : msg[i] < -20 ? -20 : msg[i];
+      const q0 = 1 / (1 + Math.exp(-m));
+      const q = q0 < 1e-6 ? 1e-6 : q0 > 1 - 1e-6 ? 1 - 1e-6 : q0;
+      wF[i] = Math.log(q);
+      wE[i] = Math.log(1 - q);
+    }
+    const PLF = this.PF;
+    const PLE = this.PE;
+    PLF[0] = 0;
+    PLE[0] = 0;
+    for (let i = 0; i < L; i++) {
+      PLF[i + 1] = PLF[i] + wF[i];
+      PLE[i + 1] = PLE[i] + wE[i];
+    }
+    const W1 = L + 1;
+    const W2 = L + 2;
+    const F = this.F;
+    const B = this.B;
+    const lse = (a: number, b: number): number => {
+      if (a === NEG) return b;
+      if (b === NEG) return a;
+      const m = a > b ? a : b;
+      return m + Math.log1p(Math.exp(-Math.abs(a - b)));
+    };
+    for (let t = 0; t < (k + 1) * W1; t++) F[t] = NEG;
+    for (let t = 0; t < (k + 1) * W2; t++) B[t] = NEG;
+    F[0] = 0;
+    for (let i = 1; i <= L; i++) F[i] = F[i - 1] + wE[i - 1];
+    for (let j = 1; j <= k; j++) {
+      const len = clue[j - 1];
+      const base = j * W1;
+      const prev = (j - 1) * W1;
+      for (let i = 1; i <= L; i++) {
+        let v = F[base + i - 1] === NEG ? NEG : F[base + i - 1] + wE[i - 1];
+        const s = i - len;
+        if (s >= 0) {
+          let t: number;
+          if (j === 1) t = F[s] === NEG ? NEG : F[s] + (PLF[i] - PLF[s]);
+          else t = s >= 1 && F[prev + s - 1] !== NEG ? F[prev + s - 1] + wE[s - 1] + (PLF[i] - PLF[s]) : NEG;
+          v = lse(v, t);
+        }
+        F[base + i] = v;
+      }
+    }
+    const Z = F[k * W1 + L];
+    if (Z === NEG) return null;
+    for (let i = 0; i <= L; i++) B[k * W2 + i] = PLE[L] - PLE[i];
+    for (let j = k - 1; j >= 0; j--) {
+      const len = clue[j];
+      const base = j * W2;
+      const next = (j + 1) * W2;
+      for (let i = L - 1; i >= 0; i--) {
+        let v = B[base + i + 1] === NEG ? NEG : wE[i] + B[base + i + 1];
+        const e = i + len;
+        if (e <= L) {
+          let t: number;
+          if (j === k - 1) t = PLF[e] - PLF[i] + (PLE[L] - PLE[e]);
+          else t = e < L && B[next + e + 1] !== NEG ? PLF[e] - PLF[i] + wE[e] + B[next + e + 1] : NEG;
+          v = lse(v, t);
+        }
+        B[base + i] = v;
+      }
+    }
+    const post = this.post;
+    for (let c = 0; c < L; c++) {
+      let acc = NEG;
+      for (let j = 0; j < k; j++) {
+        const len = clue[j];
+        for (let s = c - len + 1; s <= c; s++) {
+          if (s < 0 || s + len > L) continue;
+          let left: number;
+          if (j === 0) left = PLE[s];
+          else if (s >= 1 && F[j * W1 + s - 1] !== NEG) left = F[j * W1 + s - 1] + wE[s - 1];
+          else continue;
+          const e = s + len;
+          let right: number;
+          if (j === k - 1) right = PLE[L] - PLE[e];
+          else if (e < L && B[(j + 1) * W2 + e + 1] !== NEG) right = wE[e] + B[(j + 1) * W2 + e + 1];
+          else continue;
+          acc = lse(acc, left + (PLF[e] - PLF[s]) + right);
+        }
+      }
+      let p = Math.exp(acc - Z);
+      if (!(p >= 0)) p = 0;
+      if (p > 1) p = 1;
+      post[c] = p < 1e-9 ? 1e-9 : p > 1 - 1e-9 ? 1 - 1e-9 : p;
+    }
+    return post;
+  }
+
+  /**
+   * Loopy belief propagation over the factor graph (cells are variables,
+   * each row and column one factor): `sweeps` of row-then-column factor
+   * updates, each factor's message damped by `damping` and clamped to
+   * +-30 log-odds. Returns the per-cell filled probability. Fixed cells
+   * (already settled by line solving) enter as +-30 messages. Agent 8: I
+   * think damping 0.5 is the first attempt because it solves 3 of 4
+   * practice large puzzles and 5 of 6 fresh large draws outright, 0.7 the
+   * second because it takes one more fresh draw the first misses, and the
+   * log-space factor the third because its different rounding takes a
+   * different search path and solves i008; the attempts are cheap enough
+   * that a portfolio beats any single tuning.
+   */
+  bpBeliefs(fast: boolean, sweeps: number, damping: number, fixed: Int8Array): Float64Array {
+    const { width: W, height: H, rows, cols } = this.puzzle;
+    const N = W * H;
+    const rMsg = this.rMsg;
+    const cMsg = this.cMsg;
+    rMsg.fill(0);
+    cMsg.fill(0);
+    const msg = new Float64Array(this.maxL);
+    const belief = new Float64Array(N);
+    const factor = fast
+      ? (m: Float64Array, clue: number[], L: number): Float64Array | null => this.linePosteriorFast(m, clue, L)
+      : (m: Float64Array, clue: number[], L: number): Float64Array | null => this.linePosteriorSlow(m, clue, L);
+    for (let s = 0; s < sweeps; s++) {
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          msg[x] = fixed[y * W + x] === FILLED ? 30 : fixed[y * W + x] === EMPTY ? -30 : cMsg[y * W + x];
+        }
+        const pr = factor(msg, rows[y], W);
+        if (!pr) continue;
+        for (let x = 0; x < W; x++) {
+          const l = Math.log(pr[x] / (1 - pr[x]));
+          let nm = l - msg[x];
+          if (nm > 30) nm = 30;
+          else if (nm < -30) nm = -30;
+          const old = rMsg[y * W + x];
+          rMsg[y * W + x] = damping * old + (1 - damping) * nm;
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        for (let y = 0; y < H; y++) {
+          msg[y] = fixed[y * W + x] === FILLED ? 30 : fixed[y * W + x] === EMPTY ? -30 : rMsg[y * W + x];
+        }
+        const pr = factor(msg, cols[x], H);
+        if (!pr) continue;
+        for (let y = 0; y < H; y++) {
+          const l = Math.log(pr[y] / (1 - pr[y]));
+          let nm = l - msg[y];
+          if (nm > 30) nm = 30;
+          else if (nm < -30) nm = -30;
+          const old = cMsg[y * W + x];
+          cMsg[y * W + x] = damping * old + (1 - damping) * nm;
+        }
+      }
+    }
+    for (let i = 0; i < N; i++) {
+      const l = rMsg[i] + cMsg[i];
+      const lc = l > 30 ? 30 : l < -30 ? -30 : l;
+      belief[i] = 1 / (1 + Math.exp(-lc));
+    }
+    return belief;
+  }
+
+  /**
+   * Depth-first search guided by BP beliefs: at each node the grid is
+   * propagated, then the most confident unfixed cell (by |belief - 0.5|)
+   * is branched on, belief's value first. Agent 8: I think this ordering
+   * is the whole win because the first path it takes is right on ~99.8%
+   * of confident cells, so a solved large puzzle costs hundreds of nodes
+   * (383-1,830 measured) instead of the millions the old arbitrary
+   * first-unknown order burned; wrong branches still die by propagation
+   * and backtrack, so the search stays exact and complete within budget.
+   */
+  searchGuided(
+    grid: Int8Array,
+    budget: number,
+    belief: Float64Array,
+  ): { grid: Int8Array | null; work: number; nodes: number } {
+    const { width: W, height: H } = this.puzzle;
+    const N = W * H;
+    const order = new Int32Array(N);
+    for (let i = 0; i < N; i++) order[i] = i;
+    const conf = new Float64Array(N);
+    for (let i = 0; i < N; i++) conf[i] = Math.abs(belief[i] - 0.5);
+    // Deterministic sort: confidence desc, then the lower index.
+    const idx = Array.from(order);
+    idx.sort((a, b) => conf[b] - conf[a] || a - b);
+    for (let i = 0; i < N; i++) order[i] = idx[i];
+    let work = 0;
+    let nodes = 0;
+    let out = false;
+    let solution: Int8Array | null = null;
+
+    const visit = (g: Int8Array, dirtyRows: Uint8Array, dirtyCols: Uint8Array): void => {
+      if (out || solution) return;
+      nodes++;
+      const r = this.lineSolve(g, budget - work, dirtyRows, dirtyCols);
+      work += r.work;
+      if (work > budget) {
+        out = true;
+        return;
+      }
+      if (r.status === 'contradiction') return;
+      if (r.status === 'solved') {
+        solution = g;
+        return;
+      }
+      let cell = -1;
+      for (let i = 0; i < N; i++) {
+        if (g[order[i]] === UNKNOWN) {
+          cell = order[i];
+          break;
+        }
+      }
+      if (cell < 0) return;
+      const first = belief[cell] > 0.5 ? FILLED : EMPTY;
+      for (const v of [first, 3 - first]) {
+        const child = g.slice();
+        child[cell] = v;
+        const dr = new Uint8Array(H);
+        const dc = new Uint8Array(W);
+        dr[(cell / W) | 0] = 1;
+        dc[cell % W] = 1;
+        visit(child, dr, dc);
+        if (out || solution) return;
+      }
+    };
+
+    const dr = new Uint8Array(H).fill(1);
+    const dc = new Uint8Array(W).fill(1);
+    visit(grid, dr, dc);
+    return { grid: solution, work, nodes };
+  }
+
   /** Copy the cells of a solved line into a grid row or column. */
   private setLine(grid: Int8Array, isRow: boolean, index: number, line: Int8Array): void {
     const { width: W } = this.puzzle;
@@ -678,6 +1075,27 @@ const PROBE_BUDGET_LARGE = 40000;
 const PROBE_MAX_CELLS = 2600;
 const SEARCH_BUDGET_SMALL = 150000;
 const SEARCH_BUDGET_LARGE = 10000;
+// Agent 8: the large tier's BP-guided portfolio. One work unit is one line
+// solve; a BP sweep costs about 180 units fast, 580 slow, by wall time, so
+// the shared budget below bounds the wall as well as the counted work. One
+// guided attempt gets 30,000 line solves: measured solves need 3,700-18,900,
+// so the budget is headroom, not the typical cost. Rounds run across all
+// unsolved large puzzles before the next round starts, so one stubborn
+// puzzle cannot eat the budget before the others get their first attempt;
+// the slow log-space factor runs second because its different rounding
+// takes a different search path (it solves i008, which both fast attempts
+// miss). Agent 8: I think skipping the old large-tier probe here is right
+// because a probe pass moves about one cell on these puzzles for up to
+// 40,000 work each, while the same work buys a whole guided attempt.
+const SEARCH_BUDGET_LARGE_GUIDED = 30000;
+const LARGE_WORK_BUDGET = 220000;
+const BP_SWEEP_FAST_UNITS = 180;
+const BP_SWEEP_SLOW_UNITS = 580;
+const LARGE_ROUNDS = [
+  { fast: true, damping: 0.5, sweeps: 40 },
+  { fast: false, damping: 0.7, sweeps: 40 },
+  { fast: true, damping: 0.7, sweeps: 40 },
+];
 
 /** Solve one puzzle; always returns a grid (solved or best effort). */
 function solvePuzzle(puzzle: Puzzle): { grid: Int8Array; solved: boolean; work: number; nodes: number } {
@@ -729,9 +1147,51 @@ function gridText(puzzle: Puzzle, grid: Int8Array): string {
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+interface LargeJob {
+  id: string;
+  puzzle: Puzzle;
+  solver: Solver;
+  grid: Int8Array;
+  solved: boolean;
+}
+const largeJobs: LargeJob[] = [];
+let largeWorkLeft = LARGE_WORK_BUDGET;
 for (const id of readdirSync(I).sort()) {
   const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const { grid } = solvePuzzle(puzzle);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
+  const cells = puzzle.width * puzzle.height;
+  if (cells <= PROBE_MAX_CELLS) {
+    const { grid } = solvePuzzle(puzzle);
+    mkdirSync(join(O, id), { recursive: true });
+    writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
+  } else {
+    // Agent 8: large puzzles go to the BP-guided portfolio, not the old
+    // probe-and-search path: line solving settles ~2 cells here and the
+    // old search burns its budget without finding a solution.
+    const solver = new Solver(puzzle);
+    const grid = new Int8Array(cells);
+    const first = solver.lineSolve(grid, SEARCH_BUDGET_SMALL);
+    largeWorkLeft -= first.work;
+    largeJobs.push({ id, puzzle, solver, grid, solved: first.status === 'solved' });
+  }
+}
+for (const round of LARGE_ROUNDS) {
+  for (const job of largeJobs) {
+    if (job.solved || largeWorkLeft <= 0) continue;
+    const bpCost = round.sweeps * (round.fast ? BP_SWEEP_FAST_UNITS : BP_SWEEP_SLOW_UNITS);
+    if (bpCost > largeWorkLeft) continue;
+    const belief = job.solver.bpBeliefs(round.fast, round.sweeps, round.damping, job.grid);
+    largeWorkLeft -= bpCost;
+    const dfsBudget = Math.min(SEARCH_BUDGET_LARGE_GUIDED, largeWorkLeft);
+    if (dfsBudget <= 0) continue;
+    const sr = job.solver.searchGuided(job.grid.slice(), dfsBudget, belief);
+    largeWorkLeft -= sr.work;
+    if (sr.grid) {
+      job.grid.set(sr.grid);
+      job.solved = true;
+    }
+  }
+}
+for (const job of largeJobs) {
+  mkdirSync(join(O, job.id), { recursive: true });
+  writeFileSync(join(O, job.id, 'solution.txt'), gridText(job.puzzle, job.grid));
 }
